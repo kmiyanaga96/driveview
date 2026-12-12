@@ -1,0 +1,222 @@
+<script>
+/* DriveView - Frontend: 一覧 (カード・シリーズの束・タグバー)
+   (index.html で JsCore → JsThumbs → JsGallery → JsViewer → JsTagEditor → JsThumbEditor の順に読み込む) */
+
+// ============================================================
+// Rendering - Gallery
+// ============================================================
+
+var TITLE_EXT_RE = /\.(mp4|mkv|avi|mov|webm|zip|rar|7z|pdf)$/i;
+
+// 一覧は先頭から GALLERY_CHUNK 件ずつ描画し、末尾が近づいたら続きを追加する
+// （件数が多くても初期描画と Base64 サムネイルのデコードを最小限にする）
+var GALLERY_CHUNK = 40;
+var galleryObserver = null;
+var galleryRendered = 0;
+
+function renderGallery() {
+  var grid = document.getElementById('gallery-grid');
+  var stats = document.getElementById('gallery-stats');
+
+  grid.dataset.viewType = appState.selectedType;
+  if (appState.openSeries !== null) {
+    stats.innerHTML = '<button class="series-back-btn">← 一覧へ</button>' +
+      '<span class="series-heading" title="' + escapeHtml(appState.openSeries) + '">' + escapeHtml(appState.openSeries) + '</span>' +
+      '<span>' + appState.filteredContent.length + ' 巻</span>';
+  } else {
+    stats.textContent = appState.filteredContent.length + ' 件のコンテンツ';
+  }
+
+  if (galleryObserver) { galleryObserver.disconnect(); galleryObserver = null; }
+  if (pendingThumbObserver) pendingThumbObserver.disconnect();
+  galleryRendered = 0;
+
+  if (appState.filteredContent.length === 0) {
+    grid.innerHTML =
+      '<div class="empty-state">' +
+        '<div class="empty-state-icon">📂</div>' +
+        '<div class="empty-state-text">コンテンツが見つかりません</div>' +
+      '</div>';
+    return;
+  }
+
+  grid.innerHTML = '';
+  appendGalleryChunk_();
+}
+
+function appendGalleryChunk_() {
+  var grid = document.getElementById('gallery-grid');
+  var items = appState.galleryEntries;
+  var end = Math.min(items.length, galleryRendered + GALLERY_CHUNK);
+
+  // 文字列連結のみで一括挿入。リスナーは委譲で一括処理。
+  var parts = [];
+  for (var idx = galleryRendered; idx < end; idx++) {
+    parts.push(renderCardHtml_(items[idx], idx));
+  }
+  var sentinel = grid.querySelector('.gallery-sentinel');
+  if (sentinel) sentinel.remove();
+  grid.insertAdjacentHTML('beforeend', parts.join(''));
+  galleryRendered = end;
+  observePendingThumbs_(grid);
+
+  if (galleryRendered < items.length && window.IntersectionObserver) {
+    sentinel = document.createElement('div');
+    sentinel.className = 'gallery-sentinel';
+    grid.appendChild(sentinel);
+    if (!galleryObserver) {
+      galleryObserver = new IntersectionObserver(function (obs) {
+        if (obs[0].isIntersecting) appendGalleryChunk_();
+      }, { rootMargin: '1200px 0px' });
+    }
+    galleryObserver.observe(sentinel);
+  } else if (galleryRendered < items.length) {
+    appendGalleryChunk_(); // IntersectionObserver 非対応環境は全件描画
+  }
+}
+
+function renderCardHtml_(entry, idx) {
+  if (entry.series !== undefined) return renderBundleHtml_(entry, idx);
+  var item = entry.item;
+  var displayTitle = item.title ? item.title.replace(TITLE_EXT_RE, '') : '';
+  var delay = idx < 10 ? (idx * 0.03).toFixed(2) : '0';
+  var targetEsc = escapeHtml(item.targetId);
+
+  return '<div class="card" data-index="' + idx + '" data-target="' + targetEsc + '" data-type="' + item.type + '" style="animation-delay:' + delay + 's">' +
+      '<div class="card-thumb">' +
+        thumbImgHtml_(item.thumbnailUrl) +
+      '</div>' +
+      '<div class="card-body">' +
+        '<div class="card-title">' + escapeHtml(displayTitle) + '</div>' +
+        '<div class="card-tags">' + renderCardTags(item) + '</div>' +
+        '<div class="card-actions">' +
+          '<span class="card-action-btn tag-edit-btn">✏️ タグ</span>' +
+          '<span class="card-action-btn thumb-edit-btn">🖼️ サムネ</span>' +
+        '</div>' +
+      '</div>' +
+    '</div>';
+}
+
+// シリーズの束カード: 1巻目の表紙に重ねた影と巻数バッジ
+function renderBundleHtml_(entry, idx) {
+  var first = entry.items[0];
+  var delay = idx < 10 ? (idx * 0.03).toFixed(2) : '0';
+  return '<div class="card card-bundle" data-index="' + idx + '" data-target="' + escapeHtml(first.targetId) + '" data-type="Manga" style="animation-delay:' + delay + 's">' +
+      '<div class="card-thumb">' +
+        thumbImgHtml_(first.thumbnailUrl) +
+        '<span class="bundle-count">' + entry.items.length + '巻</span>' +
+      '</div>' +
+      '<div class="card-body">' +
+        '<div class="card-title">' + escapeHtml(entry.series) + '</div>' +
+      '</div>' +
+    '</div>';
+}
+
+// gallery-grid 用のイベント委譲（1度だけバインド）
+function setupGalleryDelegation() {
+  var grid = document.getElementById('gallery-grid');
+
+  // 漫画カードにカーソルを乗せた/触れた時点でリーダーのデータを先読みする
+  function prefetchFromEvent(e) {
+    var card = e.target.closest && e.target.closest('.card[data-type="Manga"]');
+    if (card && !card._prefetched) {
+      card._prefetched = true;
+      prefetchMangaReaderData(card.dataset.target);
+    }
+  }
+  grid.addEventListener('pointerover', prefetchFromEvent);
+
+  document.getElementById('gallery-stats').addEventListener('click', function (e) {
+    if (e.target.closest('.series-back-btn')) closeSeriesView();
+  });
+  grid.addEventListener('touchstart', prefetchFromEvent, { passive: true });
+
+  grid.addEventListener('click', function (e) {
+    var target = e.target;
+
+    if (target.closest('.tag-edit-btn')) {
+      e.stopPropagation();
+      var card = target.closest('.card');
+      if (card) openTagEditor(card.dataset.target);
+      return;
+    }
+
+    if (target.closest('.thumb-edit-btn')) {
+      e.stopPropagation();
+      var card2 = target.closest('.card');
+      if (card2) openThumbEditor(card2.dataset.target);
+      return;
+    }
+
+    var bundle = target.closest('.card-bundle');
+    if (bundle) {
+      var entry = appState.galleryEntries[parseInt(bundle.dataset.index, 10)];
+      if (entry && entry.series !== undefined) openSeriesView(entry.series);
+      return;
+    }
+
+    if (target.closest('.card-thumb') || target.closest('.card-title')) {
+      var card3 = target.closest('.card');
+      if (!card3) return;
+      var idx = parseInt(card3.dataset.index, 10);
+      var item = appState.galleryEntries[idx] && appState.galleryEntries[idx].item;
+      if (!item) return;
+      if (item.type === 'Video') openVideoModal(item);
+      else if (item.type === 'Manga') openMangaReader(item);
+    }
+  });
+}
+
+// 種別ごとにグループ化して表示（グループ内は使用数の多い順）
+function renderTagBar() {
+  var bar = document.getElementById('tag-bar');
+  var type = appState.selectedType;
+  var kinds = TAG_KINDS[type] || [];
+  var groups = [];
+  for (var g = 0; g <= kinds.length; g++) groups.push([]);
+  for (var i = 0; i < appState.allTags.length; i++) {
+    var t = parseTag(appState.allTags[i], type);
+    groups[t.kindIdx].push(t);
+  }
+
+  var parts = [];
+  var selected = appState.selectedTags;
+  var order = [];
+  for (var k = 1; k <= kinds.length; k++) order.push(k);
+  order.push(0); // その他は最後
+  for (var o = 0; o < order.length; o++) {
+    var idx = order[o];
+    var list = groups[idx];
+    if (!list.length) continue;
+    // 作者は一覧と同じ五十音順に並べる
+    if (idx && kinds[idx - 1] === TAG_AUTHOR_KIND && _volumeCollator) {
+      list.sort(function (a, b) {
+        return _volumeCollator.compare(toHiragana(a.reading || a.name), toHiragana(b.reading || b.name));
+      });
+    }
+    parts.push('<span class="tag-group-label kind-' + idx + '">' +
+      escapeHtml(idx ? kinds[idx - 1] : TAG_KIND_OTHER) + '</span>');
+    for (var j = 0; j < list.length; j++) {
+      var tag = list[j];
+      var active = selected.indexOf(tag.raw) !== -1 ? ' active' : '';
+      parts.push('<button class="tag-chip kind-' + idx + active + '" data-tag="' +
+        escapeHtml(tag.raw) + '" title="' + escapeHtml(tag.name) + '">' + escapeHtml(tag.name) + '</button>');
+    }
+  }
+  bar.innerHTML = parts.join('');
+}
+
+function setupTagBarDelegation() {
+  var bar = document.getElementById('tag-bar');
+  bar.addEventListener('click', function (e) {
+    var chip = e.target.closest('.tag-chip');
+    if (!chip) return;
+    var tag = chip.dataset.tag;
+    var idx = appState.selectedTags.indexOf(tag);
+    if (idx === -1) appState.selectedTags.push(tag);
+    else appState.selectedTags.splice(idx, 1);
+    chip.classList.toggle('active');
+    applyFilters();
+  });
+}
+</script>

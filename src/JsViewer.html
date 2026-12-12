@@ -1,0 +1,517 @@
+<script>
+/* DriveView - Frontend: 動画モーダル・漫画リーダー・チャプター
+   (index.html で JsCore → JsThumbs → JsGallery → JsViewer → JsTagEditor → JsThumbEditor の順に読み込む) */
+
+// ============================================================
+// Video Modal
+// ============================================================
+
+function openVideoModal(item) {
+  appState.currentView = 'video';
+  appState.currentItem = item;
+
+  document.getElementById('modal-title').textContent = item.title;
+
+  var iframe = document.getElementById('video-iframe');
+  // webViewLink を preview 用に変換
+  iframe.src = item.webViewUrl ? item.webViewUrl.replace(/\/view.*/, '/preview') : '';
+
+  document.getElementById('video-modal').classList.add('active');
+}
+
+function closeVideoModal() {
+  appState.currentView = 'gallery';
+  document.getElementById('video-modal').classList.remove('active');
+  document.getElementById('video-iframe').src = '';
+}
+
+// ============================================================
+// Manga Reader
+// ============================================================
+
+function openMangaReader(item) {
+  // 巻の切り替えで開き直す場合に備えて、前の巻のリスナーを外す
+  removeMangaNavigation();
+  if (appState.currentItem && appState.currentItem !== item) {
+    delete readerDataCache[appState.currentItem.targetId];
+  }
+  appState.currentView = 'manga';
+  appState.currentItem = item;
+  appState.mangaPages = [];
+  appState.currentPageIndex = 0;
+  appState.chapterSidebarOpen = false;
+
+  var displayTitle = item.title.replace(/\.(mp4|mkv|avi|mov|webm|zip|rar|7z|pdf)$/i, '');
+  document.getElementById('manga-reader-title').textContent = displayTitle;
+  document.getElementById('manga-reader-title').title = displayTitle;
+  document.getElementById('manga-page-indicator').textContent = '読み込み中...';
+  // リーダーの DOM は永続化（再ビルドや多重リスナーを避ける）。
+  ensureMangaReaderDom_();
+  MangaLoader.reset();
+  var pagesEl = document.getElementById('manga-pages');
+  var img = pagesEl.querySelector('.manga-page-img');
+  // 一覧で表示済みの表紙 (= 先頭画像) をブラウザキャッシュから即表示しておく
+  var coverId = THUMB_ID_RE.exec(item.thumbnailUrl || '');
+  var coverUrl = coverId ? thumbDisplayUrl_(item.thumbnailUrl) : '';
+  appState.mangaCoverId = coverUrl ? decodeURIComponent(coverId[1]) : null;
+  if (coverUrl) {
+    img.src = coverUrl;
+  } else {
+    img.removeAttribute('src');
+  }
+  pagesEl.classList.remove('page-loading');
+  pagesEl.querySelector('.manga-next-volume').hidden = true;
+  document.getElementById('chapter-list').innerHTML = '';
+  document.getElementById('chapter-sidebar').classList.remove('open');
+
+  document.getElementById('manga-reader').classList.add('active');
+
+  loadMangaReaderData(item.targetId, function (data) {
+    if (appState.currentItem !== item || appState.currentView !== 'manga') return;
+    appState.mangaPages = data.pages || [];
+    // チャプターは編集されるので共有キャッシュとは別の配列にする
+    appState.mangaChapters = (data.chapters || []).slice();
+    MangaLoader.setPages(appState.mangaPages, onMangaPageReady);
+    renderCurrentPage();
+    setupMangaNavigation();
+    renderChapterList();
+  });
+}
+
+function closeMangaReader() {
+  appState.currentView = 'gallery';
+  document.getElementById('manga-reader').classList.remove('active');
+  // チャプター編集を反映させるため、次回はサーバ (キャッシュ済み) から取り直す
+  if (appState.currentItem) delete readerDataCache[appState.currentItem.targetId];
+  appState.mangaPages = [];
+  appState.mangaChapters = [];
+  MangaLoader.reset();
+  removeMangaNavigation();
+}
+
+// ============================================================
+// Manga Page Loader
+// 2段階の解像度で先読みする:
+//   - 現在ページ前後は高解像度 (表示サイズに合わせた =s<px>)
+//   - その先は低解像度 (=s480) を広めに先読みし、高解像度が間に合わない時の代替にする
+// 進行方向を優先し、同時接続数を絞って近いページから順に取得する。
+// 画像は CDN (lh3) から直接取得し、失効時は drive.google.com/thumbnail にフォールバックする。
+// ============================================================
+
+var MangaLoader = (function () {
+  var HI_AHEAD = 3;      // 高解像度で先読みする先のページ数
+  var LO_AHEAD = 10;     // 低解像度で先読みする先のページ数
+  var BEHIND = 2;        // 戻る方向に保持するページ数
+  var KEEP_RANGE = 20;   // これより離れた読み込み済み画像は破棄する
+  var MAX_PARALLEL = 3;  // 少なめにして、ページ送りのたびに優先度を入れ替えやすくする
+  var LO_SIZE = 480;
+
+  var pages = [];
+  var entries = {};      // "idx:tier" -> { idx, tier, state, img, url, fallback }
+  var queue = [];
+  var active = 0;
+  var current = 0;
+  var dir = 1;
+  var onReady = null;
+  var generation = 0;    // reset 後に古い読み込み完了を無視するため
+
+  function hiSize() {
+    var px = Math.max(window.innerWidth, window.innerHeight) * (window.devicePixelRatio || 1);
+    return Math.min(1600, Math.max(800, Math.ceil(px / 200) * 200));
+  }
+
+  function urlFor(page, size, fallback) {
+    if (page.thumb && !fallback) return page.thumb + '=s' + size + '-rw';
+    return 'https://drive.google.com/thumbnail?id=' + encodeURIComponent(page.id) + '&sz=w' + size;
+  }
+
+  function want(idx, tier) {
+    if (idx < 0 || idx >= pages.length) return;
+    var key = idx + ':' + tier;
+    if (entries[key]) return;
+    entries[key] = { idx: idx, tier: tier, state: 'queued' };
+    queue.push(key);
+  }
+
+  // 小さいほど先に取得する。
+  // 低解像度は軽いので先の LO_AHEAD ページ分を優先し、連続でめくっても何かしら表示できるようにする。
+  // 高解像度は現在ページ → 次のページ… の順。読み進めて止まった時に追いつく。
+  function priority(e) {
+    var d = (e.idx - current) * dir;
+    if (d < 0) return 100 - d;                    // 戻る方向は最後
+    if (e.tier === 'lo') return d === 0 ? 0 : 2 + d;  // 0, 3..12
+    return d === 0 ? 1 : 20 + d;                  // 1, 21..23
+  }
+
+  // めくり過ぎたページの高解像度読み込みを中断して帯域を空ける
+  function abortPassed() {
+    for (var key in entries) {
+      var e = entries[key];
+      if (e.state === 'loading' && e.tier === 'hi' && (e.idx - current) * dir < 0) {
+        e.img.onload = e.img.onerror = null;
+        e.img.src = '';
+        active--;
+        delete entries[key];
+      }
+    }
+  }
+
+  function pump() {
+    queue.sort(function (a, b) { return priority(entries[a]) - priority(entries[b]); });
+    while (active < MAX_PARALLEL && queue.length) {
+      start(entries[queue.shift()]);
+    }
+  }
+
+  function start(e) {
+    var gen = generation;
+    var page = pages[e.idx];
+    var size = e.tier === 'hi' ? hiSize() : LO_SIZE;
+    var img = new Image();
+    img.decoding = 'async';
+    e.img = img;
+    e.state = 'loading';
+    active++;
+
+    function finish(ok) {
+      if (gen !== generation) return;
+      active--;
+      e.state = ok ? 'done' : 'error';
+      e.url = img.src;
+      if (ok && onReady) onReady(e.idx, e.tier);
+      pump();
+    }
+    img.onload = function () {
+      // デコードまで済ませてから差し替えるとページ送りでちらつかない
+      if (img.decode) img.decode().then(function () { finish(true); }, function () { finish(true); });
+      else finish(true);
+    };
+    img.onerror = function () {
+      if (gen !== generation) return;
+      if (!e.fallback) { // thumbnailLink の失効など → 安定URLで再試行
+        e.fallback = true;
+        img.src = urlFor(page, size, true);
+      } else {
+        finish(false);
+      }
+    };
+    if (e.idx === current) img.fetchPriority = 'high';
+    img.src = urlFor(page, size, false);
+  }
+
+  function schedule() {
+    // 遠くなった未着手・読み込み済みのエントリを捨てる
+    queue = queue.filter(function (key) {
+      var e = entries[key];
+      if (Math.abs(e.idx - current) > KEEP_RANGE) { delete entries[key]; return false; }
+      return true;
+    });
+    for (var key in entries) {
+      var e = entries[key];
+      if (e.state !== 'loading' && e.state !== 'queued' && Math.abs(e.idx - current) > KEEP_RANGE) {
+        delete entries[key];
+      }
+    }
+
+    abortPassed();
+    if (!best(current) || best(current).tier !== 'hi') want(current, 'lo');
+    want(current, 'hi');
+    for (var i = 1; i <= LO_AHEAD; i++) want(current + dir * i, 'lo');
+    for (var j = 1; j <= HI_AHEAD; j++) want(current + dir * j, 'hi');
+    for (var k = 1; k <= BEHIND; k++) want(current - dir * k, 'hi');
+    pump();
+  }
+
+  // 表示可能な最良の画像 (高解像度優先)
+  function best(idx) {
+    var hi = entries[idx + ':hi'];
+    if (hi && hi.state === 'done') return hi;
+    var lo = entries[idx + ':lo'];
+    if (lo && lo.state === 'done') return lo;
+    return null;
+  }
+
+  return {
+    hiSize: hiSize,
+    urlFor: urlFor,
+    best: best,
+    reset: function () {
+      generation++;
+      pages = []; entries = {}; queue = []; active = 0; current = 0; dir = 1; onReady = null;
+    },
+    setPages: function (list, callback) {
+      pages = list;
+      onReady = callback;
+    },
+    setCurrent: function (idx) {
+      if (idx !== current) dir = idx > current ? 1 : -1;
+      current = idx;
+      schedule();
+    }
+  };
+})();
+
+// 読み込み完了通知: 現在ページなら表示を更新する（低解像度 → 高解像度の差し替えを含む）
+function onMangaPageReady(idx) {
+  if (idx === appState.currentPageIndex) showMangaPageImage_();
+}
+
+function showMangaPageImage_() {
+  var container = document.getElementById('manga-pages');
+  var img = container.querySelector('.manga-page-img');
+  var e = MangaLoader.best(appState.currentPageIndex);
+  if (e) {
+    if (img.src !== e.url) img.src = e.url;
+    container.classList.remove('page-loading');
+  } else {
+    var page = appState.mangaPages[appState.currentPageIndex];
+    if (page && page.id === appState.mangaCoverId && img.getAttribute('src')) {
+      // 表紙と同じページ: 高解像度が届くまで一覧の表紙を表示しておく
+      return;
+    }
+    // 前のページを残さず、読み込み中であることを示す
+    img.removeAttribute('src');
+    container.classList.add('page-loading');
+  }
+}
+
+// 一度だけ生成し、ページ送りでは img.src と番号テキストのみ更新する
+function ensureMangaReaderDom_() {
+  var container = document.getElementById('manga-pages');
+  if (container._built) return container;
+
+  container.innerHTML =
+    '<img class="manga-page-img" alt="" fetchpriority="high" decoding="async">' +
+    '<div class="manga-tap-zone left"></div>' +
+    '<div class="manga-tap-zone right"></div>' +
+    '<button class="manga-nav-btn prev">❮</button>' +
+    '<button class="manga-nav-btn next">❯</button>' +
+    '<button class="manga-next-volume" hidden></button>' +
+    '<div class="manga-page-number"></div>';
+
+  // 委譲: container 内の click 1つで left/right/prev/next を捌く
+  container.addEventListener('click', function (e) {
+    if (e.target.closest('.manga-next-volume')) {
+      var next = getNextVolume(appState.currentItem);
+      if (next) openMangaReader(next);
+      return;
+    }
+    if (e.target.closest('.manga-tap-zone.left') || e.target.closest('.manga-nav-btn.prev')) {
+      mangaPagePrev();
+    } else if (e.target.closest('.manga-tap-zone.right') || e.target.closest('.manga-nav-btn.next')) {
+      mangaPageNext();
+    }
+  });
+
+  container._built = true;
+  return container;
+}
+
+function renderCurrentPage() {
+  var container = ensureMangaReaderDom_();
+  var total = appState.mangaPages.length;
+  var idx = appState.currentPageIndex;
+
+  var emptyMsg = container.querySelector('.manga-empty');
+  if (total === 0) {
+    if (!emptyMsg) {
+      var empty = document.createElement('div');
+      empty.className = 'empty-state manga-empty';
+      empty.innerHTML = '<div class="empty-state-icon">📖</div><div class="empty-state-text">ページが見つかりません</div>';
+      container.appendChild(empty);
+    }
+    var imgEmpty = container.querySelector('.manga-page-img');
+    if (imgEmpty) imgEmpty.removeAttribute('src');
+    container.querySelector('.manga-page-number').textContent = '';
+    return;
+  }
+  if (emptyMsg) emptyMsg.remove();
+
+  var img = container.querySelector('.manga-page-img');
+  var pageNum = container.querySelector('.manga-page-number');
+
+  img.alt = 'Page ' + (idx + 1);
+  pageNum.textContent = (idx + 1) + ' / ' + total;
+
+  MangaLoader.setCurrent(idx);
+  showMangaPageImage_();
+  updateNextVolumeButton_();
+
+  updatePageIndicator();
+}
+
+function mangaPageNext() {
+  if (appState.currentPageIndex < appState.mangaPages.length - 1) {
+    appState.currentPageIndex++;
+    renderCurrentPage();
+  } else if (appState.mangaPages.length) {
+    // 最終ページで「次へ」: 同じシリーズの次の巻を開く
+    var next = getNextVolume(appState.currentItem);
+    if (next) openMangaReader(next);
+  }
+}
+
+// 最終ページでのみ「次の巻へ」ボタンを出す
+function updateNextVolumeButton_() {
+  var btn = document.getElementById('manga-pages').querySelector('.manga-next-volume');
+  if (!btn) return;
+  var isLast = appState.mangaPages.length > 0 &&
+    appState.currentPageIndex === appState.mangaPages.length - 1;
+  var next = isLast ? getNextVolume(appState.currentItem) : null;
+  if (next) {
+    btn.textContent = '次の巻へ: ' + next.title.replace(TITLE_EXT_RE, '') + ' ▶';
+    btn.hidden = false;
+  } else {
+    btn.hidden = true;
+  }
+}
+
+function mangaPagePrev() {
+  if (appState.currentPageIndex > 0) {
+    appState.currentPageIndex--;
+    renderCurrentPage();
+  }
+}
+
+function setupMangaNavigation() {
+  // Keyboard navigation
+  appState._mangaKeyHandler = function (e) {
+    if (appState.currentView !== 'manga') return;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') { e.preventDefault(); mangaPageNext(); }
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') { e.preventDefault(); mangaPagePrev(); }
+  };
+  document.addEventListener('keydown', appState._mangaKeyHandler);
+
+  // Swipe navigation
+  var container = document.getElementById('manga-pages');
+  appState._swipeStartX = 0;
+  appState._swipeStartY = 0;
+
+  appState._touchStartHandler = function (e) {
+    appState._swipeStartX = e.touches[0].clientX;
+    appState._swipeStartY = e.touches[0].clientY;
+  };
+  appState._touchEndHandler = function (e) {
+    var dx = e.changedTouches[0].clientX - appState._swipeStartX;
+    var dy = e.changedTouches[0].clientY - appState._swipeStartY;
+    if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 50) {
+      if (dx < 0) mangaPageNext();  // Swipe left = next
+      else mangaPagePrev();          // Swipe right = prev
+    }
+  };
+
+  container.addEventListener('touchstart', appState._touchStartHandler, { passive: true });
+  container.addEventListener('touchend', appState._touchEndHandler, { passive: true });
+}
+
+function removeMangaNavigation() {
+  if (appState._mangaKeyHandler) {
+    document.removeEventListener('keydown', appState._mangaKeyHandler);
+    appState._mangaKeyHandler = null;
+  }
+  var container = document.getElementById('manga-pages');
+  if (container && appState._touchStartHandler) {
+    container.removeEventListener('touchstart', appState._touchStartHandler);
+    container.removeEventListener('touchend', appState._touchEndHandler);
+  }
+}
+
+function updatePageIndicator() {
+  var indicator = document.getElementById('manga-page-indicator');
+  indicator.textContent = (appState.currentPageIndex + 1) + ' / ' + appState.mangaPages.length + ' ページ';
+}
+
+function jumpToPage(pageIndex) {
+  if (pageIndex >= 0 && pageIndex < appState.mangaPages.length) {
+    appState.currentPageIndex = pageIndex;
+    renderCurrentPage();
+  }
+}
+
+// ============================================================
+// Chapter Management
+// ============================================================
+
+function toggleChapterSidebar() {
+  appState.chapterSidebarOpen = !appState.chapterSidebarOpen;
+  document.getElementById('chapter-sidebar').classList.toggle('open', appState.chapterSidebarOpen);
+}
+
+function addCurrentChapter() {
+  var label = prompt('チャプター名を入力してください:');
+  if (!label || !label.trim()) return;
+
+  var targetId = appState.currentItem.targetId;
+  var position = appState.currentPageIndex;
+  var trimmed = label.trim();
+
+  // Optimistic UI: 仮IDで先に描画し、サーバ確定で差し替える
+  var tempId = 'temp_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5);
+  var optimistic = { chapterId: tempId, targetId: targetId, position: position, label: trimmed };
+  appState.mangaChapters.push(optimistic);
+  appState.mangaChapters.sort(function (a, b) { return a.position - b.position; });
+  renderChapterList();
+  if (!appState.chapterSidebarOpen) toggleChapterSidebar();
+
+  saveChapter(targetId, position, trimmed, function (chapter) {
+    var idx = appState.mangaChapters.findIndex(function (c) { return c.chapterId === tempId; });
+    if (idx !== -1) {
+      appState.mangaChapters[idx] = chapter;
+      renderChapterList();
+    }
+  });
+}
+
+function renderChapterList() {
+  var list = document.getElementById('chapter-list');
+
+  if (appState.mangaChapters.length === 0) {
+    list.innerHTML = '<div class="chapter-empty">チャプターが登録されていません</div>';
+    return;
+  }
+
+  var parts = [];
+  for (var i = 0; i < appState.mangaChapters.length; i++) {
+    var ch = appState.mangaChapters[i];
+    parts.push(
+      '<div class="chapter-item" data-position="' + ch.position + '" data-id="' + escapeHtml(ch.chapterId) + '">' +
+        '<div class="chapter-item-info">' +
+          '<div class="chapter-item-label">' + escapeHtml(ch.label) + '</div>' +
+          '<div class="chapter-item-page">' + (ch.position + 1) + ' ページ</div>' +
+        '</div>' +
+        '<button class="chapter-delete-btn" title="削除">✕</button>' +
+      '</div>'
+    );
+  }
+  list.innerHTML = parts.join('');
+
+  // 委譲リスナーは初回のみセットアップ
+  if (!list._delegated) {
+    list._delegated = true;
+    list.addEventListener('click', function (e) {
+      var delBtn = e.target.closest('.chapter-delete-btn');
+      if (delBtn) {
+        e.stopPropagation();
+        var item = delBtn.closest('.chapter-item');
+        var chapterId = item.dataset.id;
+        if (!confirm('このチャプターを削除しますか？')) return;
+
+        // Optimistic UI: 即座にUIから削除
+        appState.mangaChapters = appState.mangaChapters.filter(function (c) {
+          return c.chapterId !== chapterId;
+        });
+        renderChapterList();
+
+        removeChapter(chapterId, function () { /* background */ });
+        return;
+      }
+
+      var row = e.target.closest('.chapter-item');
+      if (row) {
+        var pos = parseInt(row.dataset.position, 10);
+        jumpToPage(pos);
+      }
+    });
+  }
+}
+</script>

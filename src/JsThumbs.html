@@ -1,0 +1,365 @@
+<script>
+/* DriveView - Frontend: サムネイルの読み込みと失敗時の回復
+   (index.html で JsCore → JsThumbs → JsGallery → JsViewer → JsTagEditor → JsThumbEditor の順に読み込む) */
+
+// ============================================================
+// Thumbnails
+//
+// シートのサムネイルは失効しない drive.google.com/thumbnail?id=... 形式だが、これはブラウザの
+// Google ログイン Cookie で認可されるため、Cookie が届かない環境 (スマホの Safari など) では表示できない。
+// そこでサーバーが同期のたびに用意する署名付き thumbnailLink (lh3, Cookie 不要, 数時間で失効) の一覧を
+// 起動時に1回で受け取り (ThumbLinks)、それを優先して使う。
+//
+// 読み込みに失敗したら、次の経路を順に試す (どれを試したかは <img data-tried> に記録):
+//   list   : サーバーの一覧にあるリンク
+//   orig   : シートのURLそのまま (Cookie が使える端末のみ。最後の手段としても試す)
+//   api    : Drive API でその場で取り直したリンク (429/5xx は少し待って再試行)
+//   repair : サーバーにサムネイルを作り直させる (旧形式URL・漫画の先頭画像の差し替えなど)
+// 失敗は記憶しない (一時的な 429 などで以後ずっと出なくなるのを防ぐ)。全部だめなら「画像なし」を
+// 表示し、オンライン復帰・画面復帰・サーバーの一覧の到着時に再挑戦する。描き直した時も最初から試す。
+// ============================================================
+
+var THUMB_ID_RE = /^https:\/\/drive\.google\.com\/thumbnail\?id=([^&]+)/;
+var THUMB_SIZE = 400;
+
+function sizedThumbLink_(link) { return link + '=s' + THUMB_SIZE; }
+function baseThumbLink_(link) { return link ? String(link).replace(/=s\d+$/, '') : ''; }
+
+// --- サーバーが用意した署名付きリンクの一覧 ---
+var ThumbLinks = (function () {
+  var CACHE_KEY = 'thumbLinks';
+  var LOCAL_TTL_MS = 30 * 60 * 1000;  // 端末に保存した一覧を使う時間（サーバー側は最大3時間前のリンクを返す）
+  var SERVER_WAIT_MS = 5000;          // 一覧待ちの画像は、これを過ぎたら Drive API で個別に取る
+  var links = {};
+  var done = false;
+  var localPromise = null;
+  var readyPromise = null;
+
+  function init() {
+    localPromise = ContentCache.get(CACHE_KEY).then(function (entry) {
+      if (entry && entry.links && Date.now() - entry.at < LOCAL_TTL_MS) {
+        links = entry.links;
+        return true;
+      }
+      return false;
+    }, function () { return false; });
+
+    readyPromise = localPromise.then(function (fresh) {
+      if (fresh) { done = true; return; }
+      return new Promise(function (resolve) {
+        var timer = setTimeout(resolve, SERVER_WAIT_MS);
+        google.script.run
+          .withSuccessHandler(function (res) {
+            var got = (res && res.links) || {};
+            for (var id in got) links[id] = got[id];
+            ContentCache.put(CACHE_KEY, { at: Date.now(), links: got });
+            done = true;
+            clearTimeout(timer);
+            resolve();
+            retryMissingThumbs_();
+          })
+          .withFailureHandler(function () {
+            done = true;
+            clearTimeout(timer);
+            resolve();
+          })
+          .getThumbnailLinks();
+      });
+    });
+  }
+
+  return {
+    init: init,
+    // 端末に保存済みの一覧を読み終えたら呼ぶ（最初の描画からリンクを使うため）
+    whenLocal: function (callback) {
+      localPromise.then(function () { callback(); });
+    },
+    ready: function () { return readyPromise; },
+    pending: function () { return !done; },
+    get: function (fileId) { return links[fileId] || ''; },
+    set: function (fileId, link) { links[fileId] = link; },
+    forget: function (fileId) { delete links[fileId]; }
+  };
+})();
+
+// --- drive.google.com/thumbnail が使えない端末の判定 ---
+// 元のURLで失敗し、署名付きリンクで表示できた端末は localStorage に記録し、以後は元のURLを試さない
+var THUMB_BLOCKED_KEY = 'dv_thumb_via_api';
+var thumbsBlocked = null;
+
+function thumbsBlocked_() {
+  if (thumbsBlocked === null) {
+    try { thumbsBlocked = localStorage.getItem(THUMB_BLOCKED_KEY) === '1'; } catch (e) { thumbsBlocked = false; }
+  }
+  return thumbsBlocked;
+}
+
+function setThumbsBlocked_() {
+  if (thumbsBlocked) return;
+  thumbsBlocked = true;
+  try { localStorage.setItem(THUMB_BLOCKED_KEY, '1'); } catch (e) {}
+}
+
+// --- 描画 ---
+
+// カードのサムネイル <img>。署名付きリンクがあればそれを使う。Cookie が使えない端末で
+// リンクがまだ無い場合は src 無しで出し、画面に近づいた時点で取得する (observePendingThumbs_)
+function thumbImgHtml_(url) {
+  url = url || '';
+  if (!url) return '<img alt="" class="thumb-missing">';
+  var attrs = ' alt="" loading="lazy" decoding="async" onload="onThumbLoad(this)" onerror="onThumbError(this)"';
+  var m = THUMB_ID_RE.exec(url);
+  if (!m) return '<img src="' + escapeHtml(url) + '" data-via="orig" data-orig="' + escapeHtml(url) + '"' + attrs + '>';
+
+  var id = decodeURIComponent(m[1]);
+  var data = ' data-file-id="' + escapeHtml(id) + '" data-orig="' + escapeHtml(url) + '"' + attrs;
+  var link = ThumbLinks.get(id);
+  if (link) return '<img src="' + escapeHtml(sizedThumbLink_(link)) + '" data-via="list"' + data + '>';
+  if (thumbsBlocked_()) return '<img data-pending="1"' + data + '>';
+  return '<img src="' + escapeHtml(url) + '" data-via="orig"' + data + '>';
+}
+
+// リーダーの表紙・サムネイル編集など、回復処理なしで今すぐ表示するURL（無ければ空文字）
+function thumbDisplayUrl_(url) {
+  var m = THUMB_ID_RE.exec(url || '');
+  if (!m) return url || '';
+  var link = ThumbLinks.get(decodeURIComponent(m[1]));
+  if (link) return sizedThumbLink_(link);
+  return thumbsBlocked_() ? '' : url;
+}
+
+var pendingThumbObserver = null;
+
+function observePendingThumbs_(root) {
+  var imgs = root.querySelectorAll('img[data-pending]');
+  if (!imgs.length) return;
+  if (!window.IntersectionObserver) {
+    imgs.forEach(loadPendingThumb_);
+    return;
+  }
+  if (!pendingThumbObserver) {
+    pendingThumbObserver = new IntersectionObserver(function (entries) {
+      entries.forEach(function (en) {
+        if (!en.isIntersecting) return;
+        pendingThumbObserver.unobserve(en.target);
+        loadPendingThumb_(en.target);
+      });
+    }, { rootMargin: '600px 0px' });
+  }
+  imgs.forEach(function (img) { pendingThumbObserver.observe(img); });
+}
+
+function loadPendingThumb_(img) {
+  img.removeAttribute('data-pending');
+  advanceThumb_(img);
+}
+
+// --- 読み込み結果 ---
+
+function onThumbLoad(img) {
+  // 元のURLが失敗し、署名付きリンクで表示できた → この端末では以後リンクを優先する
+  var via = img.dataset.via;
+  if ((via === 'list' || via === 'api') && triedThumbs_(img).orig) setThumbsBlocked_();
+}
+
+function onThumbError(img) {
+  var via = img.dataset.via;
+  if (!via) return; // 回復処理で src を外した等
+  if (via === 'list' && img.dataset.fileId) ThumbLinks.forget(img.dataset.fileId); // 失効したリンク
+  addTriedThumb_(img, via);
+  advanceThumb_(img);
+}
+
+function advanceThumb_(img) {
+  img.classList.remove('thumb-missing');
+  nextThumbSource_(img).then(function (next) {
+    if (!img.isConnected) return;
+    if (next) {
+      img.dataset.via = next.via;
+      img.src = next.url;
+    } else {
+      markThumbMissing_(img);
+    }
+  }, function () {
+    if (img.isConnected) markThumbMissing_(img);
+  });
+}
+
+function triedThumbs_(img) {
+  var tried = {};
+  (img.dataset.tried || '').split(' ').forEach(function (k) { if (k) tried[k] = true; });
+  return tried;
+}
+
+function addTriedThumb_(img, key) {
+  if (!triedThumbs_(img)[key]) img.dataset.tried = ((img.dataset.tried || '') + ' ' + key).trim();
+}
+
+// 次に試すURLを返す（試す経路が無くなったら null）
+function nextThumbSource_(img) {
+  var tried = triedThumbs_(img);
+  var id = img.dataset.fileId;
+  var orig = img.dataset.orig || '';
+
+  if (id && !tried.list) {
+    return ThumbLinks.ready().then(function () {
+      var link = ThumbLinks.get(id);
+      if (link) return { url: sizedThumbLink_(link), via: 'list' };
+      addTriedThumb_(img, 'list');
+      return nextThumbSource_(img);
+    });
+  }
+  if (orig && !tried.orig && !thumbsBlocked_()) {
+    return Promise.resolve({ url: orig, via: 'orig' });
+  }
+  if (id && !tried.api) {
+    return fetchThumbLink_(id).then(function (link) {
+      if (link) return { url: sizedThumbLink_(link), via: 'api' };
+      addTriedThumb_(img, 'api');
+      return nextThumbSource_(img);
+    });
+  }
+  var card = img.closest && img.closest('.card');
+  var targetId = card && card.dataset.target;
+  if (targetId && !tried.repair) {
+    addTriedThumb_(img, 'repair');
+    return repairThumbnail_(targetId).then(function (url) {
+      if (url && url !== orig) {
+        img.dataset.orig = url;
+        var m = THUMB_ID_RE.exec(url);
+        if (m) {
+          // 別のファイル (漫画の先頭画像の差し替え等) → そのファイルで最初から試す
+          img.dataset.fileId = decodeURIComponent(m[1]);
+          img.dataset.tried = 'repair';
+        } else {
+          img.removeAttribute('data-file-id');
+          img.dataset.tried = 'repair';
+          return { url: url, via: 'orig' };
+        }
+      }
+      return nextThumbSource_(img);
+    });
+  }
+  if (orig && !tried.orig) return Promise.resolve({ url: orig, via: 'orig' }); // 最後の手段
+  return Promise.resolve(null);
+}
+
+function markThumbMissing_(img) {
+  img.dataset.via = '';
+  img.classList.add('thumb-missing');
+}
+
+// 「画像なし」になったサムネイルを最初から試し直す（短時間の連続実行はしない）
+var lastThumbRetry = 0;
+
+function retryMissingThumbs_() {
+  if (Date.now() - lastThumbRetry < 30 * 1000) return;
+  lastThumbRetry = Date.now();
+  document.querySelectorAll('#gallery-grid img.thumb-missing[data-orig]').forEach(function (img) {
+    img.dataset.tried = '';
+    advanceThumb_(img);
+  });
+}
+
+window.addEventListener('online', retryMissingThumbs_);
+document.addEventListener('visibilitychange', function () {
+  if (document.visibilityState === 'visible') retryMissingThumbs_();
+});
+
+// --- Drive API でリンクを個別に取得 ---
+var thumbLinkRequests = {};   // fileId -> Promise<string> (取得中のみ。失敗は記憶しない)
+var thumbRepairs = {};        // targetId -> Promise<string>
+var thumbTokenPromise = null;
+var thumbTokenTime = 0;
+var THUMB_TOKEN_TTL_MS = 45 * 60 * 1000;
+var THUMB_API_PARALLEL = 4;
+var thumbApiQueue = [];
+var thumbApiActive = 0;
+
+function getThumbToken_() {
+  if (!thumbTokenPromise || Date.now() - thumbTokenTime > THUMB_TOKEN_TTL_MS) {
+    thumbTokenTime = Date.now();
+    thumbTokenPromise = new Promise(function (resolve, reject) {
+      google.script.run.withSuccessHandler(resolve).withFailureHandler(reject).getThumbnailToken();
+    });
+    thumbTokenPromise.catch(function () { thumbTokenPromise = null; });
+  }
+  return thumbTokenPromise;
+}
+
+function runThumbApi_(task) {
+  return new Promise(function (resolve, reject) {
+    thumbApiQueue.push(function () {
+      thumbApiActive++;
+      task().then(resolve, reject).then(function () {
+        thumbApiActive--;
+        pumpThumbApi_();
+      });
+    });
+    pumpThumbApi_();
+  });
+}
+
+function pumpThumbApi_() {
+  while (thumbApiActive < THUMB_API_PARALLEL && thumbApiQueue.length) thumbApiQueue.shift()();
+}
+
+function fetchThumbLink_(fileId) {
+  if (thumbLinkRequests[fileId]) return thumbLinkRequests[fileId];
+  var request = getThumbToken_().then(function (token) {
+    return runThumbApi_(function () { return fetchThumbMeta_(fileId, token, 0); });
+  }).then(function (meta) {
+    var link = baseThumbLink_(meta && meta.thumbnailLink);
+    if (link) ThumbLinks.set(fileId, link);
+    return link;
+  }).catch(function () {
+    return '';
+  }).then(function (link) {
+    delete thumbLinkRequests[fileId];
+    return link;
+  });
+  thumbLinkRequests[fileId] = request;
+  return request;
+}
+
+// 429 (呼び出し過多) と 5xx は少し待って2回まで再試行する
+function fetchThumbMeta_(fileId, token, attempt) {
+  return fetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(fileId) +
+      '?fields=thumbnailLink&supportsAllDrives=true',
+      { headers: { 'Authorization': 'Bearer ' + token } })
+    .then(function (res) {
+      if (res.ok) return res.json();
+      if ((res.status === 429 || res.status >= 500) && attempt < 2) {
+        var wait = 800 * Math.pow(3, attempt) + Math.random() * 400;
+        return new Promise(function (resolve) { setTimeout(resolve, wait); }).then(function () {
+          return fetchThumbMeta_(fileId, token, attempt + 1);
+        });
+      }
+      if (res.status === 401) thumbTokenPromise = null; // トークン失効 → 次回取り直す
+      return {};
+    });
+}
+
+// サーバーで作り直した結果は記憶する（通信失敗は記憶せず、次回やり直す）
+function repairThumbnail_(targetId) {
+  if (!thumbRepairs[targetId]) {
+    thumbRepairs[targetId] = new Promise(function (resolve) {
+      google.script.run
+        .withSuccessHandler(function (url) {
+          if (url) {
+            appState.allContent.forEach(function (it) {
+              if (it.targetId === targetId) it.thumbnailUrl = url;
+            });
+          }
+          resolve(url || '');
+        })
+        .withFailureHandler(function () {
+          delete thumbRepairs[targetId];
+          resolve('');
+        })
+        .repairThumbnail(targetId);
+    });
+  }
+  return thumbRepairs[targetId];
+}
+</script>

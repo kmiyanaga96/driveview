@@ -15,11 +15,9 @@ function syncDriveContent() {
   var startTime = Date.now();
   var now = new Date().toISOString();
 
-  // 旧形式 (全フォルダ共通) の同期日時。ルート別の値が無い場合のみ使う
-  var legacyLastSync = props.getProperty(config.LAST_SYNC_KEY) || '';
-
   var roots = getSyncRoots_(config);
   var allItems = [];
+  /** @type {Object<string, string>} */
   var cursorUpdates = {};
   var timedOut = false;
 
@@ -28,7 +26,7 @@ function syncDriveContent() {
     if (timedOut) break; // 未着手のルートは同期位置を据え置く
 
     var key = syncCursorKey_(config, root.id);
-    var lastSync = props.getProperty(key) || legacyLastSync;
+    var lastSync = props.getProperty(key) || '';
     Logger.log('Sync ' + root.type + ' ' + root.id + ' since ' + (lastSync || 'NEVER'));
 
     var result = root.type === 'Video'
@@ -58,9 +56,9 @@ function syncDriveContent() {
   if (timedOut) {
     Logger.log('Time limit reached. Remaining items will be synced on the next run.');
   } else {
-    if (legacyLastSync) props.deleteProperty(config.LAST_SYNC_KEY);
     pruneDeletedContent_(roots, startTime, config);
-    migrateLegacyThumbnails_(startTime, config);
+    // 一覧サムネイルの署名付きリンクを残り時間で取り直す (ThumbnailService.js)
+    refreshThumbnailLinksForSync_(startTime + config.MAX_EXEC_MS);
   }
 
   Logger.log('Sync completed in ' + ((Date.now() - startTime) / 1000) + 's');
@@ -96,7 +94,6 @@ function setupSyncTrigger() {
 function forceFullSync() {
   var config = getConfig();
   var props = PropertiesService.getScriptProperties();
-  props.deleteProperty(config.LAST_SYNC_KEY);
   getSyncRoots_(config).forEach(function (root) {
     props.deleteProperty(syncCursorKey_(config, root.id));
   });
@@ -261,6 +258,7 @@ function syncMangaFolder_(folderId, lastSync, startTime, config) {
  * @param {Object} config
  */
 function pruneDeletedContent_(roots, startTime, config) {
+  /** @type {Object<string, boolean>} */
   var aliveIds = {};
   var aliveCount = { Video: 0, Manga: 0 };
 
@@ -326,42 +324,6 @@ function getMangaFirstThumbnail_(folderId, config) {
     Logger.log('Failed to get manga thumbnail for ' + folderId + ': ' + e.message);
   }
   return '';
-}
-
-/**
- * 旧形式 (数時間で失効する thumbnailLink) のサムネイルが残った行を、失効しない形式に置き換える。
- * 変更の無いフォルダは差分同期で再取得されないため、ここで移行する。時間切れなら次回に続ける。
- * カスタム (data:) サムネイルと空欄は対象外。
- * @param {number} startTime
- * @param {Object} config
- */
-function migrateLegacyThumbnails_(startTime, config) {
-  var sheet = getMainSheet_();
-  var lastRow = sheet.getLastRow();
-  if (lastRow < 2) return;
-  var rows = sheet.getRange(2, 1, lastRow - 1, 5).getValues();
-  var stablePrefix = 'https://drive.google.com/thumbnail?';
-  var changed = 0;
-
-  for (var i = 0; i < rows.length; i++) {
-    var url = String(rows[i][4] || '');
-    if (!url || url.indexOf('data:') === 0 || url.indexOf(stablePrefix) === 0) continue;
-    if (isTimeExceeded_(startTime, config.MAX_EXEC_MS)) break;
-    var id = String(rows[i][0]);
-    var fresh = rows[i][1] === 'Manga'
-      ? getMangaFirstThumbnail_(id, config)
-      : driveThumbnailUrl_(id, config.THUMB_WIDTH_GRID);
-    if (fresh && fresh !== url) {
-      // 該当セルだけ書く（同期中のサムネイル編集を巻き戻さない）
-      sheet.getRange(i + 2, 5).setValue(fresh);
-      changed++;
-    }
-  }
-
-  if (changed > 0) {
-    bumpContentVersion_();
-    Logger.log('Migrated ' + changed + ' legacy thumbnails.');
-  }
 }
 
 /**

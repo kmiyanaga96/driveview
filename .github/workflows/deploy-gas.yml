@@ -34,6 +34,9 @@ jobs:
 
       - run: npm ci --no-audit --no-fund
 
+      - name: Type check
+        run: npm run check
+
       - name: Write clasp credentials
         env:
           CLASPRC_JSON: ${{ secrets.CLASPRC_JSON }}

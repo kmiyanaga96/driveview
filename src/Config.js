@@ -46,10 +46,7 @@ function getConfig() {
 
     // ===== 同期 =====
     LAST_SYNC_KEY: 'LAST_SYNC_TIME',
-    MAX_EXEC_MS: 5 * 60 * 1000, // 5分 (1分バッファ)
-
-    // ===== Lazy Loading =====
-    MANGA_PAGE_BATCH: 10
+    MAX_EXEC_MS: 5 * 60 * 1000 // 5分 (1分バッファ)
   };
   return _configCache;
 }
