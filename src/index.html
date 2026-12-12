@@ -6,7 +6,9 @@
   <title>DriveView</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Noto+Sans+JP:wght@300;400;500;700&display=swap">
+  <link rel="preconnect" href="https://lh3.googleusercontent.com">
+  <!-- 欧文の Inter だけを読み込み、描画を止めないよう非同期で適用する。和文は端末のフォント (Stylesheet の --font) -->
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" media="print" onload="this.media='all'">
   <?!= include('Stylesheet') ?>
 </head>
 <body>
@@ -122,6 +124,11 @@
     </div>
   </div>
 
-  <?!= include('JavaScript') ?>
+  <?!= include('JsCore') ?>
+  <?!= include('JsThumbs') ?>
+  <?!= include('JsGallery') ?>
+  <?!= include('JsViewer') ?>
+  <?!= include('JsTagEditor') ?>
+  <?!= include('JsThumbEditor') ?>
 </body>
 </html>

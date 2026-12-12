@@ -1,0 +1,26 @@
+# main 以外へのブランチ push と PR で型チェック (tsc --checkJs) を走らせる。
+# main への push は deploy-gas.yml がデプロイ前に同じチェックを行う。
+name: Check
+
+on:
+  push:
+    branches-ignore: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - run: npm ci --no-audit --no-fund
+
+      - run: npm run check

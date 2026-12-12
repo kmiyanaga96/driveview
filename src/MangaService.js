@@ -1,8 +1,8 @@
 /**
  * DriveView - Manga Service
  *
- * 要件4.2: 漫画の画像URLはMainシートに記録せず、
- * ユーザー操作時にフォルダIDから動的取得する。
+ * 漫画のページ画像URLは Main シートに記録せず、
+ * リーダーを開いた時にフォルダIDから動的に取得する。
  */
 
 var MANGA_PAGES_CACHE_PREFIX = 'manga_pages2:';
@@ -89,8 +89,7 @@ function listMangaPageEntries_(folderId, config) {
     var files = response.files || [];
     for (var i = 0; i < files.length; i++) {
       // 末尾のサイズ指定 (=s220 等) を除き、クライアント側で表示サイズを付ける
-      var thumb = files[i].thumbnailLink ? files[i].thumbnailLink.replace(/=s\d+$/, '') : '';
-      entries.push([files[i].id, files[i].name, thumb]);
+      entries.push([files[i].id, files[i].name, baseThumbLink_(files[i].thumbnailLink)]);
     }
 
     pageToken = response.nextPageToken;

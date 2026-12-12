@@ -40,7 +40,7 @@ function include(filename) {
  * 全コンテンツを取得する (ギャラリー初期ロード用)。
  * クライアントが持つキャッシュの版数が最新なら本体を返さず、転送量を抑える。
  * @param {string=} clientVersion クライアントキャッシュの版数
- * @returns {{version: string, notModified: boolean, items: (Array<Object>|undefined)}}
+ * @returns {{version: string, notModified: boolean, items?: Array<Object>}}
  */
 function getAllContent(clientVersion) {
   var version = getContentVersion_();
@@ -64,9 +64,6 @@ function getAllContent(clientVersion) {
 function updateTags(targetId, tags) {
   return dbUpdateTags(targetId, tags);
 }
-
-// getAllTags は廃止 — フロントエンドの appState から直接抽出
-// getSuggestedThumbnails は廃止 — フロントエンドの appState から直接取得
 
 /**
  * サムネイルURLを更新する。
